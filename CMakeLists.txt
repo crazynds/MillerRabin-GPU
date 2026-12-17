@@ -151,7 +151,9 @@ include(FetchContent)
 FetchContent_Declare(
     GPUNTT
     GIT_REPOSITORY https://github.com/Alisah-Ozcan/GPU-NTT.git
-    GIT_TAG        main
+    # Pinned: upstream main (04b1103) removed the Root64/Ninverse64 types this
+    # code builds on. Bump deliberately, after a full --test.
+    GIT_TAG        d03c5eaeadaa780d153496afcb3b6a9b79a13a63
     UPDATE_DISCONNECTED TRUE
 )
 set(CMAKE_INSTALL_PREFIX "${CMAKE_BINARY_DIR}/gpuntt_install" CACHE PATH "" FORCE)
@@ -170,7 +172,8 @@ if(MR_USE_GPUFFT)
     FetchContent_Declare(
         GPUFFT
         GIT_REPOSITORY https://github.com/Alisah-Ozcan/GPU-FFT.git
-        GIT_TAG        main
+        # Pinned for the same reason as GPU-NTT: a moving branch can break the build.
+        GIT_TAG        b743607c1173000718ca1f84016fd03093ebb6fc
         UPDATE_DISCONNECTED TRUE
     )
     FetchContent_MakeAvailable(GPUFFT)

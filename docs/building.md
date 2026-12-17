@@ -131,12 +131,15 @@ The following libraries are downloaded and compiled by CMake via `FetchContent`
 
 Provides the GPU number-theoretic transform used by the NTT multiplication
 backends. Fetched on first `cmake` configure; subsequent builds use the cached
-copy.
+copy. It is pinned to commit `d03c5ea` in `CMakeLists.txt`: newer upstream
+commits changed the API and no longer build with this code.
 
-If the machine has no internet access, clone the repo and point CMake to it:
+If the machine has no internet access, clone the repo at that commit and point
+CMake to it:
 
 ```sh
 git clone https://github.com/Alisah-Ozcan/GPU-NTT /opt/gpuntt
+git -C /opt/gpuntt checkout d03c5eaeadaa780d153496afcb3b6a9b79a13a63
 cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_GPUNTT=/opt/gpuntt
 ```
 
@@ -147,9 +150,11 @@ cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_GPUNTT=/opt/gpuntt
 Required only when `MUL_ALG` is set to `MUL_FFT_GPUFFT` or `MUL_FFNT_GPUFFT`
 in `params.cmake`. Not downloaded otherwise.
 
-Same offline override:
+Pinned to commit `b743607` in `CMakeLists.txt`. Same offline override:
 
 ```sh
+git clone https://github.com/Alisah-Ozcan/GPU-FFT /opt/gpufft
+git -C /opt/gpufft checkout b743607c1173000718ca1f84016fd03093ebb6fc
 cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_GPUFFT=/opt/gpufft
 ```
 
