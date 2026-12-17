@@ -7,13 +7,14 @@
  *        conditionally subtracts. Compiled only when MOD_REDUCTION_ALG is
  *        MOD_RED_MONTGOMERY.
  *
- * NOTE   Measured about 1.8x slower than Barrett at 100k digits, so Barrett
- *        is the default.
- *
  * CHANGELOG
  *   2026-08-11  T += m*N is now one fused pass: the addend rides in the
  *               carry kernel load instead of being materialized first, which
  *               also makes MR_LIMB32 viable here.
+ *   2026-12-17  T += m*N is carried over the high L limbs only. The low
+ *               half is all zeros by construction; its carry into limb L
+ *               comes from its top few limbs in O(1) per candidate, and the
+ *               shift right by R is gone (the carry writes straight to d_out).
  * ───────────────────────────────────────────────────────────────────────────── */
 #include "mod/batch_mod_ctx.cuh"
 #include "util/gmp_helpers.cuh"
@@ -24,6 +25,78 @@
 #include <gmp.h>
 
 #if MOD_REDUCTION_ALG == MOD_RED_MONTGOMERY
+
+#ifndef LIMB_MASK
+#define LIMB_MASK ((1ULL << LIMB_BITS) - 1ULL)
+#endif
+
+// ── high-half-only REDC addition ──────────────────────────────────────────────
+// S = T + m*N is divisible by R = b^L, so its low L limbs normalize to zero and
+// all they contribute to S/R is the integer carry k entering limb L. Every raw
+// term v_i = T_i + (m*N)_i is non-negative and at most Vmax, so
+//   k = sum_{i<L} v_i b^(i-L) = X + eps,  X = sum_{i=L-J}^{L-1} v_i b^(i-L),
+// with 0 <= eps < Vmax / (b^J (b-1)) < 1 once J is large enough. k being an
+// integer then forces k = ceil(X): J limbs (J = 3 for every LIMB_BITS and size
+// this code supports) decide the whole low half, and the carry chain only ever
+// runs over the L high limbs.
+
+// Smallest J with b^J (b-1) > Vmax, Vmax = L (b-1)^2 + (b-1) the largest v_i
+// (a raw m*N coefficient plus one T limb). Clamped to L, where X is the whole
+// low half and eps = 0.
+static int redc_low_window(int n_limbs)
+{
+    const unsigned __int128 b = (unsigned __int128)1 << LIMB_BITS;
+    const unsigned __int128 vmax = (unsigned __int128)n_limbs * (b - 1) * (b - 1) + (b - 1);
+    unsigned __int128 lhs = b - 1;
+    int J = 0;
+    while (lhs <= vmax && J < n_limbs)
+    {
+        lhs *= b;
+        J++;
+    }
+    return J;
+}
+
+// raw[cand][L] += k, with k = ceil(X) from the top J limbs of the low half. One
+// thread per candidate. Walks X from its least significant limb up: the final
+// carry is floor(X), and any non-zero digit left behind means X is not an
+// integer, so k = floor(X) + 1. limb_ld rounds the FFT backends' doubles, so the
+// same code serves every backend.
+__global__ static void redc_low_carry_in(
+    RawT *__restrict__ raw, const LimbT *__restrict__ d_T,
+    int L, int J, int padded, int n_sum, int n_batch)
+{
+    int cand = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cand >= n_batch)
+        return;
+    RawT *r = raw + (size_t)cand * padded;
+    const LimbT *t = d_T + (size_t)cand * n_sum;
+    uint64_t c = 0;
+    bool frac = false;
+    for (int i = L - J; i < L; i++)
+    {
+        uint64_t x = limb_ld(r[i]) + limb_ld(t[i]) + c;
+        frac |= (x & LIMB_MASK) != 0;
+        c = x >> LIMB_BITS;
+    }
+    r[L] = r[L] + (RawT)(c + (frac ? 1 : 0));
+}
+
+// raw[cand][i] = raw[cand][L + i] + T[cand][L + i] for i < L: the high half of
+// S, moved to the start of the row so the ordinary carry_to_limbs (any
+// CARRY_NORM_ALG, stride padded) normalizes it straight into d_out. Reads
+// [L, 2L) and writes [0, L): no thread overwrites what another one reads.
+__global__ static void redc_fold_high(
+    RawT *__restrict__ raw, const LimbT *__restrict__ d_T,
+    int L, int padded, int n_sum, int n_batch)
+{
+    int cand = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cand >= n_batch || i >= L)
+        return;
+    RawT *r = raw + (size_t)cand * padded;
+    r[i] = r[L + i] + (RawT)limb_ld(d_T[(size_t)cand * n_sum + L + i]);
+}
 
 // Local indices (children of perf_cur->child(PERF_RED)):
 namespace
@@ -155,7 +228,8 @@ void BatchModCtx::reduce_batch(LimbT *d_out, cudaStream_t s)
     PerfNode *csub = perf_cur->child(PERF_FIN);
 
     TSTART();
-    ops::extract_low(ntt.d_buf_A, d_T, n_limbs, padded, n_sum, n_batch, s);
+    // fwd_A reads d_buf_A as RawT in every backend (double for the FFT ones).
+    ops::extract_low(reinterpret_cast<RawT *>(ntt.d_buf_A), d_T, n_limbs, padded, n_sum, n_batch, s);
     ntt.fwd_A(s);
     TSTOP(mul->child(MONTM_NTT_TLOW));
 
@@ -192,13 +266,26 @@ void BatchModCtx::reduce_batch(LimbT *d_out, cudaStream_t s)
     TSTOP(mul->child(MONTM_INTT_N));
 #endif
 
+    // S = T + m*N, normalized over its high half only (see redc_low_carry_in).
+    // The low half's carry-out is derived from its top J limbs, the high half
+    // is folded down to the start of the row, and the shift right by R is just
+    // where carry_to_limbs writes (d_out), so no shift kernel runs.
     TSTART();
-    ntt.add_raw_buf_and_carry(d_T, n_sum, s);
-    TSTOP(soma->child(MONTS_CARRY));
+    {
+        RawT *raw = reinterpret_cast<RawT *>(ntt.raw_coeffs());
+        const int J = redc_low_window(n_limbs);
+        constexpr int THR_K = 64;
+        redc_low_carry_in<<<(n_batch + THR_K - 1) / THR_K, THR_K, 0, s>>>(
+            raw, d_T, n_limbs, J, ntt.padded, n_sum, n_batch);
+        constexpr int THR = MR_THR_ADD;
+        redc_fold_high<<<dim3((unsigned)(n_limbs + THR - 1) / THR, (unsigned)n_batch), THR, 0, s>>>(
+            raw, d_T, n_limbs, ntt.padded, n_sum, n_batch);
+    }
+    TSTOP(soma->child(MONTS_VADD));
 
     TSTART();
-    ops::shift_right(d_out, d_T, n_limbs, n_limbs, n_sum, n_batch, s);
-    TSTOP(red->child(MONTR_SHIFT));
+    ntt.carry_to_limbs(d_out, n_limbs, s);
+    TSTOP(soma->child(MONTS_CARRY));
 
     TSTART();
     cond_sub_batch(d_out, s);
